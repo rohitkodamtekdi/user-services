@@ -441,8 +441,6 @@ exports.searchUsersWithOrganization = async ({
 					// Use Sequelize.where with JSONB operator for safe parameterized queries
 					// The key is validated to be alphanumeric/underscore only to prevent SQL injection
 					if (/^[a-zA-Z0-9_]+$/.test(key)) {
-						// Old exact-match filter breaks once province/site are stored as arrays
-						// userWhere[Op.and].push(Sequelize.where(Sequelize.literal(`"User".meta->>'${key}'`), value))
 						// @> matches both a plain string and an array containing the value
 						const jsonValue = Sequelize.escape(JSON.stringify(String(value)))
 						userWhere[Op.and].push(Sequelize.literal(`"User".meta->'${key}' @> ${jsonValue}::jsonb`))
