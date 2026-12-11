@@ -18,7 +18,6 @@ const userQueries = require('@database/queries/users')
 const organizationQueries = require('@database/queries/organization')
 const notificationTemplateQueries = require('@database/queries/notificationTemplate')
 const kafkaCommunication = require('@generics/kafka-communication')
-const crypto = require('crypto')
 const roleQueries = require('@database/queries/user-role')
 const orgDomainQueries = require('@database/queries/orgDomain')
 const userInviteQueries = require('@database/queries/orgUserInvite')
@@ -41,26 +40,12 @@ const notificationUtils = require('@utils/notification')
 const userHelper = require('@helpers/userHelper')
 const { broadcastEvent } = require('@helpers/eventBroadcasterMain')
 const { use } = require('i18next')
-
-/**
- * Tell brac-utility-service about a failed login (admin "login/access issues" email). Fire and forget: it must never
- * slow down or fail the login. Only the user id, or a hash of the identifier when no user matched, leaves this service.
- * @param {String} tenantCode - tenant code.
- * @param {Number|null} userId - user id when the identifier matched a user.
- * @param {String} identifier - email / phone / username that was tried.
- */
-function recordLoginFailure(tenantCode, userId, identifier) {
-	kafkaCommunication
-		.pushUtilityEvent({
-			eventId: crypto.randomUUID(),
-			eventType: 'USER_LOGIN_FAILED',
-			tenantCode,
-			userId: userId ? String(userId) : null,
-			identifierHash: crypto.createHash('sha256').update(String(identifier)).digest('hex'),
-			occurredAt: new Date().toISOString(),
-		})
-		.catch((error) => console.error('Failed to push USER_LOGIN_FAILED to kafka:', error))
-}
+const {
+	LOGIN_FAILURE_REASONS,
+	LOGIN_SOURCES,
+	recordLoginFailure,
+	resolveMissingUserReason,
+} = require('@helpers/loginFailure')
 
 module.exports = class AccountHelper {
 	/**
@@ -747,6 +732,10 @@ module.exports = class AccountHelper {
 	 */
 
 	static async login(bodyData, deviceInformation, domain) {
+		// Filled in as the login goes on, so a failure (including an unexpected error) can be reported with context
+		const failureContext = { source: LOGIN_SOURCES.USER_LOGIN }
+		const reportFailure = (reason, userId = failureContext.userId) =>
+			recordLoginFailure({ ...failureContext, userId, reason })
 		try {
 			const notFoundResponse = (message) =>
 				responses.failureResponse({
@@ -782,6 +771,8 @@ module.exports = class AccountHelper {
 					responseCode: 'CLIENT_ERROR',
 				})
 			}
+			failureContext.tenantCode = tenantDetail.code
+			failureContext.identifier = identifier
 
 			// Prepare query based on identifier type
 			const query = {
@@ -803,18 +794,21 @@ module.exports = class AccountHelper {
 			let user = userInstance ? userInstance.toJSON() : null
 
 			if (!user) {
-				recordLoginFailure(tenantDetail.code, null, identifier)
+				const { reason, userId } = await resolveMissingUserReason(userQueries, query)
+				reportFailure(reason, userId)
 				return responses.failureResponse({
 					message: 'IDENTIFIER_OR_PASSWORD_INVALID',
 					statusCode: httpStatusCode.bad_request,
 					responseCode: 'CLIENT_ERROR',
 				})
 			}
+			failureContext.userId = user.id
 
 			// Check active session limit
 			if (process.env.ALLOWED_ACTIVE_SESSIONS != null) {
 				const activeSessionCount = await userSessionsService.activeUserSessionCounts(user.id)
 				if (activeSessionCount >= process.env.ALLOWED_ACTIVE_SESSIONS) {
+					reportFailure(LOGIN_FAILURE_REASONS.ACTIVE_SESSION_LIMIT_EXCEEDED)
 					return responses.failureResponse({
 						message: 'ACTIVE_SESSION_LIMIT_EXCEEDED',
 						statusCode: httpStatusCode.not_acceptable,
@@ -826,7 +820,7 @@ module.exports = class AccountHelper {
 			// Verify password
 			const isPasswordCorrect = await bcryptJs.compare(bodyData.password, user.password)
 			if (!isPasswordCorrect) {
-				recordLoginFailure(tenantDetail.code, user.id, identifier)
+				reportFailure(LOGIN_FAILURE_REASONS.INVALID_PASSWORD)
 				return responses.failureResponse({
 					message: 'IDENTIFIER_OR_PASSWORD_INVALID',
 					statusCode: httpStatusCode.bad_request,
@@ -929,6 +923,8 @@ module.exports = class AccountHelper {
 				result,
 			})
 		} catch (error) {
+			// Only report once we know the tenant, so the event can reach that tenant's admins
+			if (failureContext.tenantCode) reportFailure(LOGIN_FAILURE_REASONS.INTERNAL_ERROR)
 			throw error
 		}
 	}
